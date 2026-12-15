@@ -13,6 +13,7 @@ vm = { path = "crates/vm" }
 arena = { path = "crates/arena" }
 exec = { path = "crates/exec" }
 thiserror = "2"
+clap = { version = "4", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
