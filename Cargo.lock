@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "arena"
+version = "0.1.0"
+dependencies = [
+ "pbc",
+ "vm",
+]
+
+[[package]]
 name = "exec"
 version = "0.1.0"
 dependencies = [
