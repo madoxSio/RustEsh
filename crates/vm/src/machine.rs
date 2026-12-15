@@ -29,6 +29,7 @@ pub struct Machine<'a> {
     memory: [i64; MEMORY_SIZE],
     calls: [usize; CALL_STACK_SIZE],
     call_depth: usize,
+    trace: Vec<i64>,
 }
 
 impl<'a> Machine<'a> {
@@ -42,6 +43,9 @@ impl<'a> Machine<'a> {
             memory: [0; MEMORY_SIZE],
             calls: [0; CALL_STACK_SIZE],
             call_depth: 0,
+            // TRACE coûte 1 : au plus `gas_budget` entrées par tour. On réserve la place
+            // une seule fois ici, donc aucun `push` ne réallouera pendant l'exécution.
+            trace: Vec::with_capacity(usize::from(gas_budget)),
         }
     }
 
@@ -73,6 +77,11 @@ impl<'a> Machine<'a> {
             }
             // -- g (gaz restant, le coût de GAS déjà payé : B.7)
             Instruction::Gas => self.stack.push(i64::from(self.gas))?,
+            // v -- (ajoute v à la trace du tour)
+            Instruction::Trace => {
+                let v = self.stack.pop()?;
+                self.trace.push(v);
+            }
             Instruction::Add => {
                 let b = self.stack.pop()?;
                 let a = self.stack.pop()?;
@@ -369,6 +378,11 @@ impl<'a> Machine<'a> {
         &self.memory
     }
 
+    /// Les valeurs passées à TRACE, dans l'ordre.
+    pub fn trace(&self) -> &[i64] {
+        &self.trace
+    }
+
     /// La pile, en lecture seule.
     pub fn stack(&self) -> &Stack {
         &self.stack
@@ -397,6 +411,7 @@ fn gas_cost(instruction: Instruction) -> u16 {
         Instruction::Const(_) => 1,
         Instruction::ConstX => 2,
         Instruction::Gas => 2,
+        Instruction::Trace => 1,
         Instruction::Drop => 1,
         Instruction::Dup => 1,
         Instruction::Swap => 1,
@@ -839,5 +854,24 @@ mod tests {
         let mut m = Machine::new(&p, 1000);
         assert_eq!(m.run(), Ok(()));
         assert_eq!(contenu(&m), vec![998]);
+    }
+
+    #[test]
+    fn programme_carres_de_la_spec() {
+        // Le programme « carrés » de la spec : affiche 3² puis 12².
+        let p = programme(&[
+            0x02, 0x00, 0x03, 0x50, 0x00, 0x09, 0xF0, 0x02, 0x00, 0x0C, 0x50, 0x00, 0x02, 0xF0,
+            0x00, 0x43, 0x04, 0x12, 0x51,
+        ]);
+        let mut m = Machine::new(&p, 1000);
+        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.trace(), &[9, 144]);
+        assert!(m.stack().is_empty());
+    }
+
+    #[test]
+    fn trace_sur_pile_vide_donne_stack_underflow() {
+        let p = programme(&[0xF0, 0x00]);
+        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::StackUnderflow));
     }
 }
