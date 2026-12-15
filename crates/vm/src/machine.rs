@@ -2,7 +2,7 @@
 
 use pbc::{Fault, Instruction, Program, decode};
 
-use crate::Stack;
+use crate::{ActRecord, Action, Stack, World};
 
 /// Nombre de cases de la mémoire (spec : 256).
 pub const MEMORY_SIZE: usize = 256;
@@ -24,12 +24,14 @@ pub enum Step {
 pub struct Machine<'a> {
     program: &'a Program,
     pc: usize,
+    gas_budget: u16,
     gas: u16,
     stack: Stack,
     memory: [i64; MEMORY_SIZE],
     calls: [usize; CALL_STACK_SIZE],
     call_depth: usize,
     trace: Vec<i64>,
+    act: Option<ActRecord>,
 }
 
 impl<'a> Machine<'a> {
@@ -38,6 +40,7 @@ impl<'a> Machine<'a> {
         Self {
             program,
             pc: 0,
+            gas_budget,
             gas: gas_budget,
             stack: Stack::new(),
             memory: [0; MEMORY_SIZE],
@@ -46,11 +49,12 @@ impl<'a> Machine<'a> {
             // TRACE coûte 1 : au plus `gas_budget` entrées par tour. On réserve la place
             // une seule fois ici, donc aucun `push` ne réallouera pendant l'exécution.
             trace: Vec::with_capacity(usize::from(gas_budget)),
+            act: None,
         }
     }
 
     /// Exécute une seule instruction : décoder, payer, exécuter, avancer.
-    pub fn step(&mut self) -> Result<Step, Fault> {
+    pub fn step(&mut self, world: &mut impl World) -> Result<Step, Fault> {
         // 1. Décoder l'instruction au pc (PcOutOfRange, BadOpcode, Truncated).
         let instruction = decode(self.program.code(), self.pc)?;
 
@@ -77,6 +81,27 @@ impl<'a> Machine<'a> {
             }
             // -- g (gaz restant, le coût de GAS déjà payé : B.7)
             Instruction::Gas => self.stack.push(i64::from(self.gas))?,
+            // -- v (capteur k, demandé au monde)
+            Instruction::Sense(k) => {
+                let v = world.sense(k).ok_or(Fault::BadSensor)?;
+                self.stack.push(v)?;
+            }
+            // arg -- ok (action k, demandée au monde ; une seule par tour)
+            Instruction::Act(k) => {
+                let arg = self.stack.pop()?;
+                let action = Action::from_k(k).ok_or(Fault::BadAction)?;
+                if self.act.is_some() {
+                    return Err(Fault::AlreadyActed);
+                }
+                let ok = world.act(action, arg);
+                self.act = Some(ActRecord { action, arg, ok });
+                self.stack.push(i64::from(ok))?;
+            }
+            // -- v (tirage aléatoire, fourni par le monde)
+            Instruction::Rand => {
+                let v = world.rand();
+                self.stack.push(v)?;
+            }
             // v -- (ajoute v à la trace du tour)
             Instruction::Trace => {
                 let v = self.stack.pop()?;
@@ -302,8 +327,6 @@ impl<'a> Machine<'a> {
                 self.stack.push(c)?;
                 self.stack.push(a)?;
             }
-            // Temporaire : les autres instructions arrivent aux prochaines étapes.
-            _ => return Err(Fault::BadOpcode),
         }
 
         // 4. Avancer à l'instruction suivante.
@@ -312,9 +335,9 @@ impl<'a> Machine<'a> {
     }
 
     /// Exécute jusqu'à `HALT` (Ok) ou jusqu'à une faute (Err).
-    pub fn run(&mut self) -> Result<(), Fault> {
+    pub fn run(&mut self, world: &mut impl World) -> Result<(), Fault> {
         loop {
-            if self.step()? == Step::Halted {
+            if self.step(world)? == Step::Halted {
                 return Ok(());
             }
         }
@@ -378,6 +401,16 @@ impl<'a> Machine<'a> {
         &self.memory
     }
 
+    /// Le gaz consommé depuis le début (le `gas_used` du `RESULT`).
+    pub fn gas_used(&self) -> u16 {
+        self.gas_budget - self.gas
+    }
+
+    /// L'action tentée pendant ce tour, s'il y en a eu une.
+    pub fn act(&self) -> Option<ActRecord> {
+        self.act
+    }
+
     /// Les valeurs passées à TRACE, dans l'ordre.
     pub fn trace(&self) -> &[i64] {
         &self.trace
@@ -411,6 +444,9 @@ fn gas_cost(instruction: Instruction) -> u16 {
         Instruction::Const(_) => 1,
         Instruction::ConstX => 2,
         Instruction::Gas => 2,
+        Instruction::Sense(_) => 8,
+        Instruction::Act(_) => 12,
+        Instruction::Rand => 5,
         Instruction::Trace => 1,
         Instruction::Drop => 1,
         Instruction::Dup => 1,
@@ -446,14 +482,13 @@ fn gas_cost(instruction: Instruction) -> u16 {
         Instruction::Return => 4,
         Instruction::JmpX => 3,
         Instruction::CallX => 7,
-        // Temporaire : complété avec les autres instructions.
-        _ => 0,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NoWorld;
 
     /// j'ai codé ca à la maain eheh : )
     /// Fabrique un programme .pbc sans constantes autour du code donné.
@@ -478,7 +513,7 @@ mod tests {
         // PUSHI16 3, PUSHI16 4, ADD, HALT
         let p = programme(&[0x02, 0x00, 0x03, 0x02, 0x00, 0x04, 0x10, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(m.stack().len(), 1);
         assert_eq!(m.stack().clone().pop(), Ok(7));
         assert_eq!(m.gas(), 1000 - 1 - 1 - 2);
@@ -489,7 +524,7 @@ mod tests {
         // PUSHI16 3, PUSHI16 4, ADD : il faut 4 de gaz, on en donne 3.
         let p = programme(&[0x02, 0x00, 0x03, 0x02, 0x00, 0x04, 0x10, 0x00]);
         let mut m = Machine::new(&p, 3);
-        assert_eq!(m.run(), Err(Fault::OutOfGas));
+        assert_eq!(m.run(&mut NoWorld), Err(Fault::OutOfGas));
         assert_eq!(m.gas(), 1);
     }
 
@@ -497,7 +532,7 @@ mod tests {
     fn add_sur_une_seule_valeur_donne_stack_underflow() {
         let p = programme(&[0x02, 0x00, 0x03, 0x10, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Err(Fault::StackUnderflow));
+        assert_eq!(m.run(&mut NoWorld), Err(Fault::StackUnderflow));
     }
 
     #[test]
@@ -505,7 +540,7 @@ mod tests {
         let p = programme(&[0x02, 0x00, 0x01, 0x10, 0x00]);
         let mut m = Machine::new(&p, 1000);
         m.stack.push(i64::MAX).unwrap();
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(m.stack().clone().pop(), Ok(i64::MIN));
     }
 
@@ -535,7 +570,7 @@ mod tests {
                 0x02, 0x00, 0x01, 0x02, 0x00, 0x02, 0x02, 0x00, 0x03, opcode, 0x00,
             ]);
             let mut m = Machine::new(&p, 1000);
-            assert_eq!(m.run(), Ok(()), "opcode {opcode:#04x}");
+            assert_eq!(m.run(&mut NoWorld), Ok(()), "opcode {opcode:#04x}");
             assert_eq!(contenu(&m), attendu, "opcode {opcode:#04x}");
             assert_eq!(m.gas(), 1000 - 4, "opcode {opcode:#04x}");
         }
@@ -546,7 +581,7 @@ mod tests {
         // Cas 010 du corpus : PUSHI16 1, OVER.
         let p = programme(&[0x02, 0x00, 0x01, 0x06, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Err(Fault::StackUnderflow));
+        assert_eq!(m.run(&mut NoWorld), Err(Fault::StackUnderflow));
         assert_eq!(m.gas(), 1000 - 2);
     }
 
@@ -556,7 +591,7 @@ mod tests {
         let mut m = Machine::new(&p, 1000);
         m.stack.push(a).unwrap();
         m.stack.push(b).unwrap();
-        m.run()?;
+        m.run(&mut NoWorld)?;
         m.stack.pop()
     }
 
@@ -587,7 +622,7 @@ mod tests {
     fn neg() {
         let p = programme(&[0x02, 0x00, 0x05, 0x15, 0x00]); // PUSHI16 5, NEG, HALT
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(m.stack().clone().pop(), Ok(-5));
         assert_eq!(m.gas(), 1000 - 1 - 2);
     }
@@ -609,7 +644,7 @@ mod tests {
             let p = programme(&[0x23, 0x00]); // NOT, HALT
             let mut m = Machine::new(&p, 1000);
             m.stack.push(a).unwrap();
-            assert_eq!(m.run(), Ok(()));
+            assert_eq!(m.run(&mut NoWorld), Ok(()));
             assert_eq!(m.stack().clone().pop(), Ok(attendu), "NOT {a}");
         }
     }
@@ -627,7 +662,7 @@ mod tests {
             let p = programme(&[0x29, 0x00]); // BNOT, HALT
             let mut m = Machine::new(&p, 1000);
             m.stack.push(a).unwrap();
-            assert_eq!(m.run(), Ok(()));
+            assert_eq!(m.run(&mut NoWorld), Ok(()));
             assert_eq!(m.stack().clone().pop(), Ok(attendu), "BNOT {a}");
         }
     }
@@ -656,7 +691,7 @@ mod tests {
         // PUSHI16 42, STORE 7, LOAD 7, HALT
         let p = programme(&[0x02, 0x00, 0x2A, 0x33, 0x07, 0x32, 0x07, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(m.memory()[7], 42);
         assert_eq!(m.stack().clone().pop(), Ok(42));
         assert_eq!(m.gas(), 1000 - 1 - 4 - 3);
@@ -669,7 +704,7 @@ mod tests {
             0x02, 0x00, 0x09, 0x02, 0x00, 0xFF, 0x31, 0x02, 0x00, 0xFF, 0x30, 0x00,
         ]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(m.memory()[255], 9);
         assert_eq!(m.stack().clone().pop(), Ok(9));
     }
@@ -680,13 +715,17 @@ mod tests {
             let p = programme(&[0x30, 0x00]); // LOADX, HALT
             let mut m = Machine::new(&p, 1000);
             m.stack.push(addr).unwrap();
-            assert_eq!(m.run(), Err(Fault::OutOfBounds), "LOADX {addr}");
+            assert_eq!(m.run(&mut NoWorld), Err(Fault::OutOfBounds), "LOADX {addr}");
 
             let p = programme(&[0x31, 0x00]); // STOREX, HALT
             let mut m = Machine::new(&p, 1000);
             m.stack.push(1).unwrap();
             m.stack.push(addr).unwrap();
-            assert_eq!(m.run(), Err(Fault::OutOfBounds), "STOREX {addr}");
+            assert_eq!(
+                m.run(&mut NoWorld),
+                Err(Fault::OutOfBounds),
+                "STOREX {addr}"
+            );
         }
     }
 
@@ -695,7 +734,7 @@ mod tests {
         // Cas 063 du corpus : STORE 0 sur une pile vide.
         let p = programme(&[0x33, 0x00, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Err(Fault::StackUnderflow));
+        assert_eq!(m.run(&mut NoWorld), Err(Fault::StackUnderflow));
     }
 
     #[test]
@@ -706,7 +745,7 @@ mod tests {
             0x02, 0x00, 0x01, 0x40, 0x00, 0x03, 0x02, 0x00, 0x02, 0x43, 0x00,
         ]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(contenu(&m), vec![1]); // PUSHI16 2 a été sauté
     }
 
@@ -719,7 +758,7 @@ mod tests {
             0x02, 0x00, 0x03, 0x43, 0x02, 0x00, 0x01, 0x11, 0x04, 0x42, 0xFF, 0xF7, 0x00,
         ]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(contenu(&m), vec![0]);
         // PUSHI16 3 (1) + 3 tours de JUMPDEST, PUSHI16, SUB, DUP, JNZ (1+1+2+1+2) + HALT (0)
         assert_eq!(m.gas(), 1000 - 1 - 3 * 7);
@@ -729,13 +768,22 @@ mod tests {
     fn cible_sans_jumpdest_donne_bad_jump() {
         // JMP +0 : la cible est le HALT qui suit, pas un JUMPDEST.
         let p = programme(&[0x40, 0x00, 0x00, 0x00]);
-        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::BadJump));
+        assert_eq!(
+            Machine::new(&p, 1000).run(&mut NoWorld),
+            Err(Fault::BadJump)
+        );
         // JMP +100 : hors du code.
         let p = programme(&[0x40, 0x00, 0x64, 0x00]);
-        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::BadJump));
+        assert_eq!(
+            Machine::new(&p, 1000).run(&mut NoWorld),
+            Err(Fault::BadJump)
+        );
         // JMP -10 : avant le début du code.
         let p = programme(&[0x40, 0xFF, 0xF6, 0x00]);
-        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::BadJump));
+        assert_eq!(
+            Machine::new(&p, 1000).run(&mut NoWorld),
+            Err(Fault::BadJump)
+        );
     }
 
     #[test]
@@ -743,7 +791,7 @@ mod tests {
         // PUSHI16 1, JZ +100, HALT : 1 n'est pas 0, donc pas de saut et pas de BadJump.
         let p = programme(&[0x02, 0x00, 0x01, 0x41, 0x00, 0x64, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert!(m.stack().is_empty()); // JZ a quand même dépilé
     }
 
@@ -755,7 +803,7 @@ mod tests {
             0x02, 0x00, 0x03, 0x50, 0x00, 0x01, 0x00, 0x43, 0x04, 0x12, 0x51,
         ]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(contenu(&m), vec![9]);
         assert_eq!(m.gas(), 1000 - (1 + 6 + 1 + 1 + 2 + 4));
     }
@@ -766,14 +814,17 @@ mod tests {
         // 0: CALL +1 | 3: HALT | 4: JUMPDEST | 5: CALL -4 | 8: RETURN
         let p = programme(&[0x50, 0x00, 0x01, 0x00, 0x43, 0x50, 0xFF, 0xFC, 0x51]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Err(Fault::CallStackOverflow));
+        assert_eq!(m.run(&mut NoWorld), Err(Fault::CallStackOverflow));
         assert_eq!(1000 - m.gas(), 118); // gas_used du fichier attendu
     }
 
     #[test]
     fn return_sans_appel_donne_call_stack_underflow() {
         let p = programme(&[0x51]); // RETURN
-        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::CallStackUnderflow));
+        assert_eq!(
+            Machine::new(&p, 1000).run(&mut NoWorld),
+            Err(Fault::CallStackUnderflow)
+        );
     }
 
     #[test]
@@ -781,7 +832,7 @@ mod tests {
         // 0: PUSHI16 4 | 3: JMPX | 4: JUMPDEST | 5: HALT
         let p = programme(&[0x02, 0x00, 0x04, 0x44, 0x43, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert!(m.stack().is_empty()); // JMPX a dépilé sa cible
     }
 
@@ -792,7 +843,7 @@ mod tests {
             let p = programme(&[0x44, 0x00]);
             let mut m = Machine::new(&p, 1000);
             m.stack.push(t).unwrap();
-            assert_eq!(m.run(), Err(Fault::BadJump), "JMPX {t}");
+            assert_eq!(m.run(&mut NoWorld), Err(Fault::BadJump), "JMPX {t}");
         }
     }
 
@@ -804,7 +855,7 @@ mod tests {
             0x02, 0x00, 0x06, 0x52, 0x00, 0x00, 0x43, 0x02, 0x00, 0x2A, 0x51,
         ]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(contenu(&m), vec![42]);
         assert_eq!(m.gas(), 1000 - (1 + 7 + 1 + 1 + 4));
     }
@@ -814,7 +865,7 @@ mod tests {
         // CONST 1, HALT
         let p = programme_avec_constantes(&[10, i64::MIN], &[0x01, 0x00, 0x01, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(contenu(&m), vec![i64::MIN]);
     }
 
@@ -823,7 +874,7 @@ mod tests {
         // PUSHI16 0, CONSTX, HALT
         let p = programme_avec_constantes(&[77], &[0x02, 0x00, 0x00, 0x08, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(contenu(&m), vec![77]);
     }
 
@@ -831,20 +882,26 @@ mod tests {
     fn constante_inexistante_donne_bad_const() {
         // CONST 1 alors qu'il n'y a qu'une constante.
         let p = programme_avec_constantes(&[77], &[0x01, 0x00, 0x01, 0x00]);
-        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::BadConst));
+        assert_eq!(
+            Machine::new(&p, 1000).run(&mut NoWorld),
+            Err(Fault::BadConst)
+        );
         // CONSTX avec un numéro négatif ou trop grand.
         for k in [-1, 1, i64::MAX] {
             let p = programme_avec_constantes(&[77], &[0x08, 0x00]);
             let mut m = Machine::new(&p, 1000);
             m.stack.push(k).unwrap();
-            assert_eq!(m.run(), Err(Fault::BadConst), "CONSTX {k}");
+            assert_eq!(m.run(&mut NoWorld), Err(Fault::BadConst), "CONSTX {k}");
         }
     }
 
     #[test]
     fn constx_sur_pile_vide_donne_stack_underflow() {
         let p = programme_avec_constantes(&[77], &[0x08, 0x00]);
-        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::StackUnderflow));
+        assert_eq!(
+            Machine::new(&p, 1000).run(&mut NoWorld),
+            Err(Fault::StackUnderflow)
+        );
     }
 
     #[test]
@@ -852,7 +909,7 @@ mod tests {
         // Exemple de B.7 : GAS, HALT avec un budget de 1000.
         let p = programme(&[0x71, 0x00]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(contenu(&m), vec![998]);
     }
 
@@ -864,7 +921,7 @@ mod tests {
             0x00, 0x43, 0x04, 0x12, 0x51,
         ]);
         let mut m = Machine::new(&p, 1000);
-        assert_eq!(m.run(), Ok(()));
+        assert_eq!(m.run(&mut NoWorld), Ok(()));
         assert_eq!(m.trace(), &[9, 144]);
         assert!(m.stack().is_empty());
     }
@@ -872,6 +929,89 @@ mod tests {
     #[test]
     fn trace_sur_pile_vide_donne_stack_underflow() {
         let p = programme(&[0xF0, 0x00]);
-        assert_eq!(Machine::new(&p, 1000).run(), Err(Fault::StackUnderflow));
+        assert_eq!(
+            Machine::new(&p, 1000).run(&mut NoWorld),
+            Err(Fault::StackUnderflow)
+        );
+    }
+
+    /// Un monde de test : chaque capteur vaut 10 fois son numéro (13 maximum),
+    /// les actions réussissent, et le hasard vaut 7.
+    #[derive(Default)]
+    struct MondeDeTest {
+        actions: Vec<(Action, i64)>,
+    }
+
+    impl World for MondeDeTest {
+        fn sense(&mut self, k: u8) -> Option<i64> {
+            (k <= 13).then_some(i64::from(k) * 10)
+        }
+
+        fn act(&mut self, action: Action, arg: i64) -> bool {
+            self.actions.push((action, arg));
+            true
+        }
+
+        fn rand(&mut self) -> i64 {
+            7
+        }
+    }
+
+    #[test]
+    fn sense_et_rand_demandent_au_monde() {
+        // SENSE 2, RAND, HALT
+        let p = programme(&[0x60, 0x02, 0x70, 0x00]);
+        let mut m = Machine::new(&p, 1000);
+        assert_eq!(m.run(&mut MondeDeTest::default()), Ok(()));
+        assert_eq!(contenu(&m), vec![20, 7]);
+        assert_eq!(m.gas_used(), 8 + 5);
+    }
+
+    #[test]
+    fn capteur_inconnu_donne_bad_sensor() {
+        let p = programme(&[0x60, 0xC8, 0x00]); // SENSE 200
+        let mut m = Machine::new(&p, 1000);
+        assert_eq!(m.run(&mut MondeDeTest::default()), Err(Fault::BadSensor));
+    }
+
+    #[test]
+    fn act_empile_son_issue() {
+        // Cas 060 du corpus : PUSHI16 0, ACT 1 (TAKE), TRACE, HALT.
+        let p = programme(&[0x02, 0x00, 0x00, 0x61, 0x01, 0xF0, 0x00]);
+        let mut m = Machine::new(&p, 1000);
+        let mut monde = MondeDeTest::default();
+        assert_eq!(m.run(&mut monde), Ok(()));
+        assert_eq!(m.trace(), &[1]);
+        assert_eq!(m.gas_used(), 14);
+        assert_eq!(monde.actions, vec![(Action::Take, 0)]);
+        let attendu = ActRecord {
+            action: Action::Take,
+            arg: 0,
+            ok: true,
+        };
+        assert_eq!(m.act(), Some(attendu));
+    }
+
+    #[test]
+    fn deuxieme_act_donne_already_acted_sans_demander_au_monde() {
+        // Cas 032 du corpus : deux fois PUSHI16 0, ACT 1.
+        let p = programme(&[
+            0x02, 0x00, 0x00, 0x61, 0x01, 0x02, 0x00, 0x00, 0x61, 0x01, 0x00,
+        ]);
+        let mut m = Machine::new(&p, 1000);
+        let mut monde = MondeDeTest::default();
+        assert_eq!(m.run(&mut monde), Err(Fault::AlreadyActed));
+        assert_eq!(m.gas_used(), 26);
+        assert_eq!(monde.actions.len(), 1); // le monde n'a été appelé qu'une fois
+    }
+
+    #[test]
+    fn action_inconnue_donne_bad_action_sans_rien_consigner() {
+        let p = programme(&[0x02, 0x00, 0x00, 0x61, 0x04, 0x00]); // PUSHI16 0, ACT 4
+        let mut m = Machine::new(&p, 1000);
+        let mut monde = MondeDeTest::default();
+        assert_eq!(m.run(&mut monde), Err(Fault::BadAction));
+        assert_eq!(m.act(), None);
+        assert!(monde.actions.is_empty());
     }
 }
