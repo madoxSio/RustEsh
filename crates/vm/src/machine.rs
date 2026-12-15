@@ -37,13 +37,19 @@ pub struct Machine<'a> {
 impl<'a> Machine<'a> {
     /// Prépare une machine au début du programme, avec le budget de gaz donné.
     pub fn new(program: &'a Program, gas_budget: u16) -> Self {
+        Self::with_memory(program, gas_budget, [0; MEMORY_SIZE])
+    }
+
+    /// Prépare une machine avec une mémoire de départ : celle laissée par le tour
+    /// précédent (la mémoire est persistante d'un tour à l'autre, B.1).
+    pub fn with_memory(program: &'a Program, gas_budget: u16, memory: [i64; MEMORY_SIZE]) -> Self {
         Self {
             program,
             pc: 0,
             gas_budget,
             gas: gas_budget,
             stack: Stack::new(),
-            memory: [0; MEMORY_SIZE],
+            memory,
             calls: [0; CALL_STACK_SIZE],
             call_depth: 0,
             // TRACE coûte 1 : au plus `gas_budget` entrées par tour. On réserve la place
