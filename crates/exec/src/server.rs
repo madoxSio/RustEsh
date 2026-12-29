@@ -5,6 +5,7 @@ use std::io::{self, BufRead, Write};
 use pbc::Program;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vm::{MEMORY_SIZE, Machine, NoWorld};
 
 use crate::SPEC_VERSION;
 use crate::message::{decode_hex, split_line};
@@ -48,6 +49,32 @@ struct Session {
     code_len: usize,
 }
 
+/// Le contenu de `EXEC` : quel programme lancer, avec quelle mémoire et quel gaz.
+#[derive(Deserialize)]
+struct Exec {
+    session: String,
+    mem: Vec<i64>,
+    budget: i64,
+}
+
+/// L'action tentée par le programme, dans `RESULT`.
+#[derive(Serialize)]
+struct Act {
+    kind: &'static str,
+    arg: i64,
+    ok: bool,
+}
+
+/// Le contenu de `RESULT` : tout ce que l'exécution a donné.
+#[derive(Serialize)]
+struct RunResult {
+    mem: Vec<i64>,
+    gas_used: u16,
+    fault: Option<String>,
+    act: Option<Act>,
+    trace: Vec<i64>,
+}
+
 /// Sert un client, du premier message jusqu'à la fin de la connexion.
 pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
     // 1. Le bonjour.
@@ -62,8 +89,24 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()
     // 2. Les demandes, une par une, jusqu'au départ du client.
     let mut programs = Vec::new();
     while let Some(line) = read_message(input)? {
-        match submit(&line, &mut programs) {
-            Ok(session) => send(output, "SESSION", &session)?,
+        let answer = match split_line(&line) {
+            Some(("SUBMIT", json)) => {
+                submit(json, &mut programs).map(|session| send(output, "SESSION", &session))
+            }
+            Some(("EXEC", json)) => {
+                run(json, &programs).map(|result| send(output, "RESULT", &result))
+            }
+            Some(_) => Err(ErrorReply {
+                code: "unexpected_message",
+                message: "message inattendu à ce moment",
+            }),
+            None => Err(ErrorReply {
+                code: "bad_frame",
+                message: "il manque l'espace entre le nom et le contenu",
+            }),
+        };
+        match answer {
+            Ok(sent) => sent?,
             Err(error) => {
                 send(output, "ERROR", &error)?;
                 if error.closes() {
@@ -120,17 +163,7 @@ fn open(line: &str) -> Result<Ready, ErrorReply> {
 }
 
 /// Traite un `SUBMIT` : traduit l'hexadécimal, charge le programme et le range.
-fn submit(line: &str, programs: &mut Vec<Program>) -> Result<Session, ErrorReply> {
-    let (name, json) = split_line(line).ok_or(ErrorReply {
-        code: "bad_frame",
-        message: "il manque l'espace entre le nom et le contenu",
-    })?;
-    if name != "SUBMIT" {
-        return Err(ErrorReply {
-            code: "unexpected_message",
-            message: "message inattendu à ce moment",
-        });
-    }
+fn submit(json: &str, programs: &mut Vec<Program>) -> Result<Session, ErrorReply> {
     let bytes = serde_json::from_str::<String>(json)
         .ok()
         .and_then(|text| decode_hex(&text))
@@ -155,6 +188,67 @@ fn submit(line: &str, programs: &mut Vec<Program>) -> Result<Session, ErrorReply
         pbc_sha256: sha256_hex(&bytes),
         code_len,
     })
+}
+
+/// Traite un `EXEC` : vérifie la demande, puis fait tourner la machine.
+fn run(json: &str, programs: &[Program]) -> Result<RunResult, ErrorReply> {
+    let exec: Exec = serde_json::from_str(json).map_err(|_| ErrorReply {
+        code: "bad_frame",
+        message: "le contenu de EXEC est invalide",
+    })?;
+    if !valid_session(&exec.session) {
+        return Err(ErrorReply {
+            code: "bad_frame",
+            message: "numéro de session mal formé",
+        });
+    }
+    let program = find_program(&exec.session, programs).ok_or(ErrorReply {
+        code: "no_such_session",
+        message: "session inconnue",
+    })?;
+    let memory: [i64; MEMORY_SIZE] = exec.mem.try_into().map_err(|_| ErrorReply {
+        code: "bad_memory",
+        message: "la mémoire doit avoir 256 valeurs",
+    })?;
+    let budget = u16::try_from(exec.budget)
+        .ok()
+        .filter(|&budget| budget > 0)
+        .ok_or(ErrorReply {
+            code: "bad_budget",
+            message: "le budget doit être entre 1 et 65535",
+        })?;
+
+    let mut machine = Machine::with_memory(program, budget, memory);
+    let outcome = machine.run(&mut NoWorld);
+
+    Ok(RunResult {
+        mem: machine.memory().to_vec(),
+        gas_used: machine.gas_used(),
+        fault: outcome.err().map(|fault| fault.to_string()),
+        act: machine.act().map(|act| Act {
+            kind: act.action.name(),
+            arg: act.arg,
+            ok: act.ok,
+        }),
+        trace: machine.trace().to_vec(),
+    })
+}
+
+/// Vrai si le numéro de session a 1 à 64 caractères, tous permis par K.4.
+fn valid_session(session: &str) -> bool {
+    (1..=64).contains(&session.len())
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Le programme de cette session : « 1 » est le premier déposé.
+fn find_program<'a>(session: &str, programs: &'a [Program]) -> Option<&'a Program> {
+    programs
+        .iter()
+        .enumerate()
+        .find(|(index, _)| (index + 1).to_string() == session)
+        .map(|(_, program)| program)
 }
 
 /// L'empreinte SHA-256 des octets, en hexadécimal minuscule.
@@ -234,5 +328,36 @@ mod tests {
         let reponse = converse(&format!("OPEN {{\"proto\":1}}\n{}", HALT.repeat(18)));
         assert_eq!(reponse.matches("SESSION {").count(), 16);
         assert_eq!(reponse.matches("too_many_sessions").count(), 2);
+    }
+
+    /// PUSHI16 3, PUSHI16 4, ADD, TRACE, HALT.
+    const TROIS_PLUS_QUATRE: &str = "SUBMIT \"50424331010000000000000902000302000410f000\"\n";
+
+    /// Dépose 3 + 4, puis envoie un `EXEC` avec ces réglages.
+    fn execute(session: &str, cases: usize, budget: i64) -> String {
+        let mem = vec!["0"; cases].join(",");
+        converse(&format!(
+            "OPEN {{\"proto\":1}}\n{TROIS_PLUS_QUATRE}EXEC {{\"session\":\"{session}\",\"mem\":[{mem}],\"budget\":{budget}}}\n"
+        ))
+    }
+
+    #[test]
+    fn exec_recoit_result() {
+        let reponse = execute("1", 256, 1000);
+        assert!(reponse.ends_with("\"gas_used\":5,\"fault\":null,\"act\":null,\"trace\":[7]}\n"));
+    }
+
+    #[test]
+    fn exec_rend_la_faute() {
+        assert!(execute("1", 256, 3).contains("\"gas_used\":2,\"fault\":\"OutOfGas\""));
+    }
+
+    #[test]
+    fn exec_refuse_les_mauvaises_demandes() {
+        assert!(execute("2", 256, 1000).contains("no_such_session"));
+        assert!(execute("a b", 256, 1000).contains("bad_frame"));
+        assert!(execute("1", 255, 1000).contains("bad_memory"));
+        assert!(execute("1", 256, 0).contains("bad_budget"));
+        assert!(execute("1", 256, 65536).contains("bad_budget"));
     }
 }
