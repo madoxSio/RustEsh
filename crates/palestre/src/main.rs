@@ -5,11 +5,9 @@ use std::process::ExitCode;
 
 use arena::{Config, Match, Outcome};
 use clap::{Parser, Subcommand};
+use exec::SPEC_VERSION;
 use pbc::{Program, assemble};
 use vm::{Machine, NoWorld};
-
-/// La version de la spec que suit ce programme (gardée à un seul endroit : la v2 arrive).
-const SPEC_VERSION: &str = "1.9.0";
 
 #[derive(Parser)]
 #[command(name = "palestre", about = "Machine PBC, assembleur et arène locale")]
