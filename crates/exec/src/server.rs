@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use vm::{MEMORY_SIZE, Machine};
 
 use crate::SPEC_VERSION;
-use crate::message::{ErrorReply, Failure, decode_hex, read_message, send, split_line};
+use crate::message::{ErrorReply, Failure, decode_hex, read_message, send, split_line, unexpected};
 use crate::remote::Remote;
 
 /// Nombre maximum de programmes déposés par connexion.
@@ -65,31 +65,27 @@ struct RunResult {
 
 /// Sert un client, du premier message jusqu'à la fin de la connexion.
 pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
-    // 1. Le bonjour.
-    let Some(line) = read_message(input)? else {
-        return Ok(());
-    };
-    match open(&line) {
-        Ok(ready) => send(output, "READY", &ready)?,
-        Err(error) => return send(output, "ERROR", &error),
+    match talk(input, output) {
+        Ok(()) | Err(Failure::Gone) => Ok(()),
+        Err(Failure::Io(error)) => Err(error),
+        Err(Failure::Refused(error)) => send(output, "ERROR", &error),
     }
+}
 
-    // 2. Les demandes, une par une, jusqu'au départ du client.
+/// La conversation : le bonjour, puis les demandes une par une. S'arrête au premier échec qui
+/// ferme la connexion.
+fn talk(input: &mut impl BufRead, output: &mut impl Write) -> Result<(), Failure> {
+    let ready = open(&read_message(input)?)?;
+    send(output, "READY", &ready)?;
+
     let mut programs = Vec::new();
-    while let Some(line) = read_message(input)? {
+    loop {
+        let line = read_message(input)?;
         match answer(&line, &mut programs, input, output) {
-            Ok(()) => {}
-            Err(Failure::Gone) => return Ok(()),
-            Err(Failure::Io(error)) => return Err(error),
-            Err(Failure::Refused(error)) => {
-                send(output, "ERROR", &error)?;
-                if error.closes() {
-                    return Ok(());
-                }
-            }
+            Err(Failure::Refused(error)) if !error.closes() => send(output, "ERROR", &error)?,
+            other => other?,
         }
     }
-    Ok(())
 }
 
 /// Répond à une demande : `SUBMIT` ou `EXEC`.
@@ -108,12 +104,7 @@ fn answer(
             let result = run(json, programs, input, output)?;
             send(output, "RESULT", &result)?;
         }
-        Some(_) => {
-            return Err(Failure::Refused(ErrorReply {
-                code: "unexpected_message",
-                message: "message inattendu à ce moment",
-            }));
-        }
+        Some((name, _)) => return Err(Failure::Refused(unexpected(name))),
         None => {
             return Err(Failure::Refused(ErrorReply {
                 code: "bad_frame",
@@ -131,10 +122,7 @@ fn open(line: &str) -> Result<Ready, ErrorReply> {
         message: "il manque l'espace entre le nom et le contenu",
     })?;
     if name != "OPEN" {
-        return Err(ErrorReply {
-            code: "unexpected_message",
-            message: "le premier message doit être OPEN",
-        });
+        return Err(unexpected(name));
     }
     let open: Open = serde_json::from_str(json).map_err(|_| ErrorReply {
         code: "bad_frame",
@@ -414,5 +402,29 @@ mod tests {
     fn client_parti_pendant_une_question_ne_recoit_plus_rien() {
         assert!(joue("").ends_with("SENSE {\"k\":7}\n"));
         assert!(joue("SENSED {\"value\":2}\n").ends_with("\"arg\":2}\n"));
+    }
+
+    #[test]
+    fn nom_inconnu_donne_bad_frame() {
+        assert!(converse("BONJOUR {}\n").contains("bad_frame"));
+        assert!(converse("OPEN {\"proto\":1}\nBONJOUR {}\n").contains("bad_frame"));
+        assert!(joue("BONJOUR {}\n").contains("bad_frame"));
+    }
+
+    #[test]
+    fn ligne_trop_longue_donne_bad_frame() {
+        // La plus longue ligne permise fait 196 678 octets, saut de ligne compris.
+        let bonjour = "OPEN {\"proto\":1}";
+        let permise = format!("{bonjour}{}\n", " ".repeat(196_677 - bonjour.len()));
+        let trop_longue = format!("{bonjour}{}\n", " ".repeat(196_678 - bonjour.len()));
+        assert!(converse(&permise).contains("READY"));
+        assert!(converse(&trop_longue).contains("bad_frame"));
+    }
+
+    #[test]
+    fn octets_qui_ne_sont_pas_du_texte_donnent_bad_frame() {
+        let mut output = Vec::new();
+        serve(&mut [0xFF, 0xFE, b'\n'].as_slice(), &mut output).unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("bad_frame"));
     }
 }

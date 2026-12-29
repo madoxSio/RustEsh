@@ -6,12 +6,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use vm::{Action, World};
 
-use crate::message::{ErrorReply, Failure, read_message, send, split_line};
+use crate::message::{ErrorReply, Failure, read_message, send, split_line, unexpected};
 
+/// Un monde qui ne sait rien : il demande tout au client.
 pub(crate) struct Remote<'a, R, W> {
     pub(crate) input: &'a mut R,
     pub(crate) output: &'a mut W,
-
+    /// Le premier problème rencontré. Dès qu'il y en a un, on ne pose plus de question.
     pub(crate) failure: Option<Failure>,
 }
 
@@ -47,6 +48,7 @@ struct Drew {
 }
 
 impl<R: BufRead, W: Write> Remote<'_, R, W> {
+    /// Pose une question, sauf s'il y a déjà eu un problème. Un échec est retenu.
     fn ask<T: DeserializeOwned>(
         &mut self,
         name: &str,
@@ -73,16 +75,13 @@ impl<R: BufRead, W: Write> Remote<'_, R, W> {
         expected: &str,
     ) -> Result<T, Failure> {
         send(self.output, name, question)?;
-        let line = read_message(self.input)?.ok_or(Failure::Gone)?;
+        let line = read_message(self.input)?;
         let (received, json) = split_line(&line).ok_or(ErrorReply {
             code: "bad_frame",
             message: "il manque l'espace entre le nom et le contenu",
         })?;
         if received != expected {
-            return Err(Failure::Refused(ErrorReply {
-                code: "unexpected_message",
-                message: "ce n'est pas la réponse attendue",
-            }));
+            return Err(Failure::Refused(unexpected(received)));
         }
         let answer = serde_json::from_str(json).map_err(|_| ErrorReply {
             code: "bad_frame",

@@ -1,8 +1,17 @@
 //! Lecture et écriture des messages en mode texte : une ligne `NOM JSON` par message (K.2).
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use serde::Serialize;
+
+/// Taille maximale d'une ligne du client, saut de ligne compris (K.2).
+const LINE_MAX: u64 = 196_678;
+
+/// Tous les noms de message du protocole (K.3).
+const NAMES: [&str; 13] = [
+    "OPEN", "READY", "SUBMIT", "SESSION", "EXEC", "SENSE", "SENSED", "ACT", "ACTED", "RAND",
+    "DREW", "RESULT", "ERROR",
+];
 
 /// Le contenu de `ERROR` : un code de K.8 et une explication.
 #[derive(Debug, Serialize)]
@@ -12,6 +21,7 @@ pub(crate) struct ErrorReply {
 }
 
 impl ErrorReply {
+    /// Vrai si cette erreur ferme la connexion. Seuls deux refus la laissent ouverte (K.8).
     pub(crate) fn closes(&self) -> bool {
         self.code != "too_many_sessions" && self.code != "no_such_session"
     }
@@ -40,11 +50,45 @@ impl From<ErrorReply> for Failure {
     }
 }
 
-/// Lit une ligne. `None` si le client est parti, même au milieu d'une ligne (K.8).
-pub(crate) fn read_message(input: &mut impl BufRead) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    Ok(line.strip_suffix('\n').map(str::to_string))
+/// Lit une ligne, sans jamais lire plus de `LINE_MAX` octets.
+///
+/// Un client parti, même au milieu d'une ligne, donne `Failure::Gone` (K.8).
+pub(crate) fn read_message(input: &mut impl BufRead) -> Result<String, Failure> {
+    let mut bytes = Vec::new();
+    input
+        .by_ref()
+        .take(LINE_MAX)
+        .read_until(b'\n', &mut bytes)?;
+    if bytes.pop_if(|last| *last == b'\n').is_none() {
+        if bytes.len() as u64 == LINE_MAX {
+            return Err(Failure::Refused(ErrorReply {
+                code: "bad_frame",
+                message: "ligne trop longue",
+            }));
+        }
+        return Err(Failure::Gone);
+    }
+    let line = String::from_utf8(bytes).map_err(|_| ErrorReply {
+        code: "bad_frame",
+        message: "la ligne n'est pas du texte UTF-8",
+    })?;
+    Ok(line)
+}
+
+/// L'erreur pour un message qui n'a rien à faire là : son nom est inconnu, ou ce n'est pas son
+/// tour.
+pub(crate) fn unexpected(name: &str) -> ErrorReply {
+    if NAMES.contains(&name) {
+        ErrorReply {
+            code: "unexpected_message",
+            message: "ce message n'est pas attendu maintenant",
+        }
+    } else {
+        ErrorReply {
+            code: "bad_frame",
+            message: "nom de message inconnu",
+        }
+    }
 }
 
 /// Écrit un message `NOM JSON` sur une ligne, et l'envoie tout de suite.
