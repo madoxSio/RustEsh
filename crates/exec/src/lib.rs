@@ -1,6 +1,7 @@
 //! Le serveur d'exécution (annexe K).
 
 pub mod message;
+mod remote;
 pub mod server;
 
 /// La version de la spec que suit ce programme (gardée à un seul endroit : la v2 arrive).

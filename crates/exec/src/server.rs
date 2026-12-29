@@ -5,13 +5,15 @@ use std::io::{self, BufRead, Write};
 use pbc::Program;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vm::{MEMORY_SIZE, Machine, NoWorld};
+use vm::{MEMORY_SIZE, Machine};
 
 use crate::SPEC_VERSION;
-use crate::message::{decode_hex, split_line};
+use crate::message::{ErrorReply, Failure, decode_hex, read_message, send, split_line};
+use crate::remote::Remote;
 
 /// Nombre maximum de programmes déposés par connexion.
 const SESSIONS_MAX: usize = 16;
+
 /// Le contenu de `OPEN` : le client dit bonjour.
 #[derive(Deserialize)]
 struct Open {
@@ -25,20 +27,6 @@ struct Ready {
     spec: &'static str,
     spec_version: &'static str,
     sessions_max: usize,
-}
-
-/// Le contenu de `ERROR` : un code de K.8 et une explication.
-#[derive(Serialize)]
-struct ErrorReply {
-    code: &'static str,
-    message: &'static str,
-}
-
-impl ErrorReply {
-    /// Vrai si cette erreur ferme la connexion. Seuls deux refus la laissent ouverte (K.8).
-    fn closes(&self) -> bool {
-        self.code != "too_many_sessions" && self.code != "no_such_session"
-    }
 }
 
 /// Le contenu de `SESSION` : le programme est chargé, voici son numéro.
@@ -89,25 +77,11 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()
     // 2. Les demandes, une par une, jusqu'au départ du client.
     let mut programs = Vec::new();
     while let Some(line) = read_message(input)? {
-        let answer = match split_line(&line) {
-            Some(("SUBMIT", json)) => {
-                submit(json, &mut programs).map(|session| send(output, "SESSION", &session))
-            }
-            Some(("EXEC", json)) => {
-                run(json, &programs).map(|result| send(output, "RESULT", &result))
-            }
-            Some(_) => Err(ErrorReply {
-                code: "unexpected_message",
-                message: "message inattendu à ce moment",
-            }),
-            None => Err(ErrorReply {
-                code: "bad_frame",
-                message: "il manque l'espace entre le nom et le contenu",
-            }),
-        };
-        match answer {
-            Ok(sent) => sent?,
-            Err(error) => {
+        match answer(&line, &mut programs, input, output) {
+            Ok(()) => {}
+            Err(Failure::Gone) => return Ok(()),
+            Err(Failure::Io(error)) => return Err(error),
+            Err(Failure::Refused(error)) => {
                 send(output, "ERROR", &error)?;
                 if error.closes() {
                     return Ok(());
@@ -118,18 +92,36 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()
     Ok(())
 }
 
-/// Lit une ligne. `None` si le client est parti, même au milieu d'une ligne (K.8).
-fn read_message(input: &mut impl BufRead) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    Ok(line.strip_suffix('\n').map(str::to_string))
-}
-
-/// Écrit un message `NOM JSON` sur une ligne, et l'envoie tout de suite.
-fn send(output: &mut impl Write, name: &str, content: &impl Serialize) -> io::Result<()> {
-    let json = serde_json::to_string(content)?;
-    writeln!(output, "{name} {json}")?;
-    output.flush()
+/// Répond à une demande : `SUBMIT` ou `EXEC`.
+fn answer(
+    line: &str,
+    programs: &mut Vec<Program>,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), Failure> {
+    match split_line(line) {
+        Some(("SUBMIT", json)) => {
+            let session = submit(json, programs)?;
+            send(output, "SESSION", &session)?;
+        }
+        Some(("EXEC", json)) => {
+            let result = run(json, programs, input, output)?;
+            send(output, "RESULT", &result)?;
+        }
+        Some(_) => {
+            return Err(Failure::Refused(ErrorReply {
+                code: "unexpected_message",
+                message: "message inattendu à ce moment",
+            }));
+        }
+        None => {
+            return Err(Failure::Refused(ErrorReply {
+                code: "bad_frame",
+                message: "il manque l'espace entre le nom et le contenu",
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Traite le premier message : ce doit être un `OPEN` avec la version 1 du protocole.
@@ -191,16 +183,21 @@ fn submit(json: &str, programs: &mut Vec<Program>) -> Result<Session, ErrorReply
 }
 
 /// Traite un `EXEC` : vérifie la demande, puis fait tourner la machine.
-fn run(json: &str, programs: &[Program]) -> Result<RunResult, ErrorReply> {
+fn run(
+    json: &str,
+    programs: &[Program],
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<RunResult, Failure> {
     let exec: Exec = serde_json::from_str(json).map_err(|_| ErrorReply {
         code: "bad_frame",
         message: "le contenu de EXEC est invalide",
     })?;
     if !valid_session(&exec.session) {
-        return Err(ErrorReply {
+        return Err(Failure::Refused(ErrorReply {
             code: "bad_frame",
             message: "numéro de session mal formé",
-        });
+        }));
     }
     let program = find_program(&exec.session, programs).ok_or(ErrorReply {
         code: "no_such_session",
@@ -219,7 +216,15 @@ fn run(json: &str, programs: &[Program]) -> Result<RunResult, ErrorReply> {
         })?;
 
     let mut machine = Machine::with_memory(program, budget, memory);
-    let outcome = machine.run(&mut NoWorld);
+    let mut world = Remote {
+        input,
+        output,
+        failure: None,
+    };
+    let outcome = machine.run(&mut world);
+    if let Some(failure) = world.failure {
+        return Err(failure);
+    }
 
     Ok(RunResult {
         mem: machine.memory().to_vec(),
@@ -359,5 +364,55 @@ mod tests {
         assert!(execute("1", 255, 1000).contains("bad_memory"));
         assert!(execute("1", 256, 0).contains("bad_budget"));
         assert!(execute("1", 256, 65536).contains("bad_budget"));
+    }
+
+    /// SENSE 7, ACT 0, TRACE, RAND, TRACE, HALT, lancé avec ces réponses du client.
+    fn joue(reponses: &str) -> String {
+        let mem = vec!["0"; 256].join(",");
+        converse(&format!(
+            "OPEN {{\"proto\":1}}\nSUBMIT \"50424331010000000000000860076100f070f000\"\nEXEC {{\"session\":\"1\",\"mem\":[{mem}],\"budget\":1000}}\n{reponses}"
+        ))
+    }
+
+    #[test]
+    fn les_questions_passent_par_le_client() {
+        let sortie = joue("SENSED {\"value\":2}\nACTED {\"ok\":true}\nDREW {\"value\":42}\n");
+        assert!(
+            sortie.contains(
+                "\nSENSE {\"k\":7}\nACT {\"kind\":\"MOVE\",\"arg\":2}\nRAND {}\nRESULT {"
+            )
+        );
+        assert!(sortie.ends_with(
+            "\"gas_used\":27,\"fault\":null,\"act\":{\"kind\":\"MOVE\",\"arg\":2,\"ok\":true},\"trace\":[1,42]}\n"
+        ));
+    }
+
+    #[test]
+    fn capteur_inconnu_du_client_donne_bad_sensor() {
+        let sortie = joue("SENSED {\"fault\":\"BadSensor\"}\n");
+        assert!(sortie.contains("\"gas_used\":8,\"fault\":\"BadSensor\""));
+    }
+
+    #[test]
+    fn mauvaise_reponse_ferme_sans_result() {
+        let cas = [
+            ("ACTED {\"ok\":true}\n", "unexpected_message"),
+            ("SENSED {}\n", "bad_frame"),
+            (
+                "SENSED {\"value\":1,\"fault\":\"BadSensor\"}\n",
+                "bad_frame",
+            ),
+        ];
+        for (reponse, code) in cas {
+            let sortie = joue(reponse);
+            assert!(sortie.contains(code), "{reponse}");
+            assert!(!sortie.contains("RESULT"), "{reponse}");
+        }
+    }
+
+    #[test]
+    fn client_parti_pendant_une_question_ne_recoit_plus_rien() {
+        assert!(joue("").ends_with("SENSE {\"k\":7}\n"));
+        assert!(joue("SENSED {\"value\":2}\n").ends_with("\"arg\":2}\n"));
     }
 }

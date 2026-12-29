@@ -1,4 +1,62 @@
-//! Lecture des messages en mode texte : une ligne `NOM JSON` par message (K.2).
+//! Lecture et écriture des messages en mode texte : une ligne `NOM JSON` par message (K.2).
+
+use std::io::{self, BufRead, Write};
+
+use serde::Serialize;
+
+/// Le contenu de `ERROR` : un code de K.8 et une explication.
+#[derive(Debug, Serialize)]
+pub(crate) struct ErrorReply {
+    pub(crate) code: &'static str,
+    pub(crate) message: &'static str,
+}
+
+impl ErrorReply {
+    pub(crate) fn closes(&self) -> bool {
+        self.code != "too_many_sessions" && self.code != "no_such_session"
+    }
+}
+
+/// Pourquoi une demande n'a pas abouti.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// Le client est parti : on ferme sans rien dire.
+    Gone,
+    /// La lecture ou l'écriture a échoué.
+    Io(io::Error),
+    /// Le client s'est trompé : on lui répond `ERROR`.
+    Refused(ErrorReply),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Failure::Io(error)
+    }
+}
+
+impl From<ErrorReply> for Failure {
+    fn from(error: ErrorReply) -> Self {
+        Failure::Refused(error)
+    }
+}
+
+/// Lit une ligne. `None` si le client est parti, même au milieu d'une ligne (K.8).
+pub(crate) fn read_message(input: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(line.strip_suffix('\n').map(str::to_string))
+}
+
+/// Écrit un message `NOM JSON` sur une ligne, et l'envoie tout de suite.
+pub(crate) fn send(
+    output: &mut impl Write,
+    name: &str,
+    content: &impl Serialize,
+) -> io::Result<()> {
+    let json = serde_json::to_string(content)?;
+    writeln!(output, "{name} {json}")?;
+    output.flush()
+}
 
 /// Coupe une ligne en deux : le nom du message, puis sa charge JSON.
 ///
@@ -20,6 +78,7 @@ pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// La valeur d'un chiffre hexadécimal, de 0 à 15.
 fn hex_digit(c: u8) -> Option<u8> {
     let digit = char::from(c).to_digit(16)?;
     u8::try_from(digit).ok()
