@@ -1,15 +1,15 @@
 //! La commande `palestre` : assembler un agent, l'exécuter seul, ou jouer un match.
 
+use std::fs::{File, OpenOptions};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use arena::{Config, Match, Outcome};
 use clap::{Parser, Subcommand};
+use exec::SPEC_VERSION;
 use pbc::{Program, assemble};
 use vm::{Machine, NoWorld};
-
-/// La version de la spec que suit ce programme (gardée à un seul endroit : la v2 arrive).
-const SPEC_VERSION: &str = "1.9.0";
 
 #[derive(Parser)]
 #[command(name = "palestre", about = "Machine PBC, assembleur et arène locale")]
@@ -36,6 +36,15 @@ enum Command {
         #[arg(long, default_value_t = 1000)]
         budget: u16,
     },
+    /// Sert un client à travers deux fichiers (annexe K).
+    Exec {
+        /// Le fichier où le client écrit ses messages.
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Le fichier où le serveur écrit ses réponses.
+        #[arg(long = "out")]
+        output: PathBuf,
+    },
     /// Joue un match local entre deux agents.
     Match {
         /// L'agent 0 (départ au coin nord-ouest).
@@ -59,6 +68,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Asm { input, output } => cmd_asm(&input, &output),
         Command::Run { agent, budget } => cmd_run(&agent, budget),
+        Command::Exec { input, output } => cmd_exec(&input, &output),
         Command::Match {
             agent0,
             agent1,
@@ -112,6 +122,20 @@ fn cmd_run(agent: &Path, budget: u16) -> Result<(), String> {
     println!("gaz      : {} / {budget}", machine.gas_used());
     println!("trace    : {:?}", machine.trace());
     Ok(())
+}
+
+fn cmd_exec(input: &Path, output: &Path) -> Result<(), String> {
+    // L'ordre compte : l'entrée d'abord, sinon client et serveur s'attendent sans fin (K.0).
+    let reader =
+        File::open(input).map_err(|e| format!("ouverture de {} : {e}", input.display()))?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(output)
+        .map_err(|e| format!("ouverture de {} : {e}", output.display()))?;
+    exec::server::serve(&mut BufReader::new(reader), &mut writer)
+        .map_err(|e| format!("échange avec le client : {e}"))
 }
 
 fn cmd_match(a: &Path, b: &Path, turns: i64, seed: u64, show: bool) -> Result<(), String> {
